@@ -407,6 +407,8 @@ The server also exposes PR tooling (`list_prs`, `get_pr_impact`, `triage_prs`) s
 
 graphify parses ~40 programming languages locally with tree-sitter AST, and maps docs, PDFs, images, and audio/video through an optional semantic pass. Full list: **[Supported inputs](https://docs.graphify.com/concepts/supported-inputs)**.
 
+Lean 4 (`.lean`) gets conservative deterministic extraction: the file, its module imports, nothing else; malformed or multiline imports fail closed.
+
 ---
 
 ## Common commands
