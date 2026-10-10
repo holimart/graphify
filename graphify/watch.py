@@ -946,6 +946,96 @@ def _stabilize_rebuild_cwd(watch_path: Path) -> bool:
         return False
 
 
+_STAT_SIDECAR = "extract_stat.json"
+
+
+def _rel_key(path: Path, root: Path) -> str | None:
+    try:
+        return Path(os.path.abspath(path)).relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
+def _stat_map(files: list[Path], root: Path) -> dict[str, list[int]]:
+    """Per-file ``[mtime_ns, size]`` keyed by root-relative posix path."""
+    stats: dict[str, list[int]] = {}
+    for f in files:
+        key = _rel_key(f, root)
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        if key is not None:
+            stats[key] = [st.st_mtime_ns, st.st_size]
+    return stats
+
+
+def _file_sig(path: Path) -> list[int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return [st.st_mtime_ns, st.st_size]
+
+
+def _read_stat_sidecar(out: Path) -> tuple[dict[str, list[int]], list[int] | None] | None:
+    """Raw sidecar contents ``(files, graph_sig)``, or None if absent/corrupt."""
+    try:
+        data = json.loads((out / _STAT_SIDECAR).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return None
+    files = {str(k): list(v) for k, v in data["files"].items()}
+    graph_sig = data.get("graph")
+    return files, (list(graph_sig) if isinstance(graph_sig, list) else None)
+
+
+def _load_stat_sidecar(out: Path) -> dict[str, list[int]] | None:
+    """Trusted stat baseline, or None (full extraction) when absent, corrupt, or stale.
+
+    The sidecar describes the graph it was written beside. If ``graph.json`` no
+    longer has the recorded stat (edited, replaced, or rewritten by another tool),
+    the baseline says nothing about what the graph contains, so it is discarded.
+    """
+    raw = _read_stat_sidecar(out)
+    if raw is None:
+        return None
+    files, graph_sig = raw
+    if graph_sig is None or _file_sig(out / "graph.json") != graph_sig:
+        return None
+    return files
+
+
+def _save_stat_sidecar(watch_path: Path, st: dict) -> None:
+    """Persist per-file stats of files the graph now reflects.
+
+    Unvisited files (budget stop) keep their PREVIOUS stat, so they still read as
+    changed on the next run; files that never reached the graph are omitted.
+    """
+    out = watch_path / _GRAPHIFY_OUT
+    raw = _read_stat_sidecar(out)
+    prev = raw[0] if raw is not None else {}
+    unvisited = set(st.get("unvisited_files", []))
+    files: dict[str, list[int]] = {}
+    for rel, sig in st.get("stats", {}).items():
+        chosen = prev.get(rel) if rel in unvisited else sig
+        if chosen is not None:
+            files[rel] = chosen
+    out.mkdir(exist_ok=True)
+    tmp = out / (_STAT_SIDECAR + ".tmp")
+    payload = {"version": 1, "files": files, "graph": _file_sig(out / "graph.json")}
+    tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    tmp.replace(out / _STAT_SIDECAR)
+
+
+def _remaining_budget(deadline: float | None) -> float | None:
+    """Seconds left before ``deadline`` (monotonic), or None for unlimited."""
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
 def _rebuild_code(
     watch_path: Path,
     *,
@@ -955,8 +1045,70 @@ def _rebuild_code(
     no_cluster: bool = False,
     acquire_lock: bool = True,
     block_on_lock: bool = False,
+    budget_seconds: float | None = None,
+    changed_only: bool = False,
+    status: dict | None = None,
 ) -> bool:
-    """Re-run AST extraction + build + optional cluster + report for code files. No LLM needed.
+    """Code-graph rebuild with a wall-clock budget and an incremental stat skip.
+
+    Default (no ``changed_paths``, no ``force``): files whose ``(mtime_ns, size)``
+    match the stat sidecar ``graphify-out/extract_stat.json`` are NOT re-extracted;
+    only changed/new/deleted files are, exactly like the watcher's incremental path.
+    No sidecar (first run) means a full extraction. ``force`` re-extracts everything.
+
+    ``budget_seconds``: stop extraction at the deadline. Extraction is grouped by
+    top-level directory; groups not started by the deadline are reported as
+    ``unvisited_roots`` and their files keep their previous graph state. The graph
+    is written with ``partial: true`` and ``unvisited_roots``. Budgeted extraction
+    resolves cross-group references only within the group, a known approximation.
+
+    ``changed_only``: refuse (return False) rather than fall back to a full
+    extraction when there is no stat baseline.
+
+    ``status`` (optional dict) receives ``partial``, ``unvisited_roots``,
+    ``unvisited_files``, ``touched`` (root-relative files re-extracted) and ``stats``.
+    """
+    st = status if status is not None else {}
+    deadline = None if budget_seconds is None else time.monotonic() + budget_seconds
+    ok = _rebuild_code_impl(
+        watch_path,
+        changed_paths=changed_paths,
+        follow_symlinks=follow_symlinks,
+        force=force,
+        no_cluster=no_cluster,
+        acquire_lock=acquire_lock,
+        block_on_lock=block_on_lock,
+        budget_deadline=deadline,
+        changed_only=changed_only,
+        status=st,
+    )
+    if ok and "stats" in st:
+        if changed_paths is None:
+            _save_stat_sidecar(watch_path, st)
+        else:
+            # An explicit change-set run only refreshed the changed files; the
+            # sidecar would now claim the whole corpus is reflected. Drop it so
+            # the next default update re-baselines with a full pass.
+            (watch_path / _GRAPHIFY_OUT / _STAT_SIDECAR).unlink(missing_ok=True)
+    return ok
+
+
+def _rebuild_code_impl(
+    watch_path: Path,
+    *,
+    changed_paths: list[Path] | None = None,
+    follow_symlinks: bool = False,
+    force: bool = False,
+    no_cluster: bool = False,
+    acquire_lock: bool = True,
+    block_on_lock: bool = False,
+    budget_deadline: float | None = None,
+    changed_only: bool = False,
+    status: dict,
+) -> bool:
+    """Internal body of :func:`_rebuild_code`. Full-rebuild contract:
+
+    Re-run AST extraction + build + optional cluster + report for code files. No LLM needed.
 
     When ``force`` is True the node-count safety check in ``to_json`` is bypassed
     so the rebuilt graph overwrites graph.json even if it has fewer nodes.
@@ -1014,6 +1166,9 @@ def _rebuild_code(
                 force=force,
                 no_cluster=no_cluster,
                 acquire_lock=False,
+                budget_seconds=_remaining_budget(budget_deadline),
+                changed_only=changed_only,
+                status=status,
             )
             # Late-arrival drain: another hook may have queued work while we
             # were rebuilding. Loop up to _PENDING_DRAIN_MAX_PASSES times so a
@@ -1031,6 +1186,9 @@ def _rebuild_code(
                         force=force,
                         no_cluster=no_cluster,
                         acquire_lock=False,
+                        budget_seconds=_remaining_budget(budget_deadline),
+                        changed_only=changed_only,
+                        status=status,
                     ) and ok
             return ok
 
@@ -1088,6 +1246,32 @@ def _rebuild_code(
                 ast_doc_files.append(p)
 
         existing_graph = out / "graph.json"
+        # Stat baseline (ph-graphify-update-budget): a FULL rebuild keeps all its
+        # sweeps (gitignore eviction, corpus sweep, #2495), but only files whose
+        # stat changed since the last graph are re-extracted. Unchanged files'
+        # AST nodes are preserved by the full-rebuild reconcile (it evicts only
+        # the nodes of sources it re-extracts).
+        stats = _stat_map(code_files, watch_root)
+        status.update({
+            "partial": False, "unvisited_roots": [], "unvisited_files": [],
+            "touched": [], "stats": stats,
+        })
+        stat_subset: set[Path] | None = None
+        if changed_paths is None and not force:
+            baseline = _load_stat_sidecar(out)
+            if baseline is None or not existing_graph.exists():
+                if changed_only:
+                    print("[graphify watch] --changed-only: no stat baseline yet; "
+                          "run a full `graphify update` first (or pass --force).")
+                    return False
+            else:
+                changed_rel = {rel for rel, sig in stats.items() if baseline.get(rel) != sig}
+                stat_subset = {
+                    Path(os.path.abspath(p)) for p in code_files
+                    if _rel_key(p, watch_root) in changed_rel
+                }
+                print(f"[graphify watch] stat baseline: {len(changed_rel)} of "
+                      f"{len(stats)} code files changed since the last graph")
         if not code_files and not existing_graph.exists():
             print("[graphify watch] No code files found - nothing to rebuild.")
             return False
@@ -1229,6 +1413,10 @@ def _rebuild_code(
             # rebuilt_source_identities, #2333 COEXIST) leaves their existing
             # AST heading layer intact alongside the semantic layer.
             extract_targets = [p for p in code_files if p not in semantic_doc_files]
+            if stat_subset is not None:
+                extract_targets = [
+                    p for p in extract_targets if Path(os.path.abspath(p)) in stat_subset
+                ]
 
         # #2406: an incremental rebuild parses only the changed files, so the
         # cross-file resolvers could not see a callee living in an unchanged
@@ -1250,7 +1438,7 @@ def _rebuild_code(
         # is parsed, mutated, or emitted from them (see extract()'s docstring).
         resolution_context_nodes: list[dict] = []
         resolution_context_edges: list[dict] = []
-        if changed_paths is not None and existing_graph.exists():
+        if (changed_paths is not None or stat_subset is not None) and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
                 ctx_graph = json.loads(existing_graph.read_text(encoding="utf-8"))
@@ -1314,15 +1502,58 @@ def _rebuild_code(
                 resolution_context_edges = []
 
         commit = _git_head(cwd=watch_root)
-        result = extract(
-            extract_targets,
-            cache_root=watch_root,
-            resolution_context_nodes=resolution_context_nodes or None,
-            resolution_context_edges=resolution_context_edges or None,
-        ) if extract_targets else {
-            "nodes": [], "edges": [], "hyperedges": [],
-            "input_tokens": 0, "output_tokens": 0,
-        }
+        if budget_deadline is not None and extract_targets:
+            # Budgeted extraction: one extract() per top-level directory, checking
+            # the deadline before each. Groups not started are unvisited.
+            groups: dict[str, list[Path]] = {}
+            for target in extract_targets:
+                rel = _rel_key(target, watch_root) or str(target)
+                head_name = rel.split("/", 1)[0] if "/" in rel else "."
+                groups.setdefault(head_name, []).append(target)
+            merged_nodes: list[dict] = []
+            merged_edges: list[dict] = []
+            merged_hyper: list[dict] = []
+            visited_targets: list[Path] = []
+            for group_name in sorted(groups):
+                if time.monotonic() >= budget_deadline:
+                    status["unvisited_roots"].append(group_name)
+                    status["unvisited_files"] += [
+                        _rel_key(t, watch_root) or str(t) for t in groups[group_name]
+                    ]
+                    continue
+                part = extract(
+                    groups[group_name],
+                    cache_root=watch_root,
+                    resolution_context_nodes=resolution_context_nodes or None,
+                    resolution_context_edges=resolution_context_edges or None,
+                )
+                merged_nodes.extend(part.get("nodes", []))
+                merged_edges.extend(part.get("edges", []))
+                merged_hyper.extend(part.get("hyperedges", []))
+                visited_targets.extend(groups[group_name])
+            result = {
+                "nodes": merged_nodes, "edges": merged_edges, "hyperedges": merged_hyper,
+                "input_tokens": 0, "output_tokens": 0,
+            }
+            extract_targets = visited_targets
+            status["partial"] = bool(status["unvisited_roots"])
+        else:
+            result = extract(
+                extract_targets,
+                cache_root=watch_root,
+                resolution_context_nodes=resolution_context_nodes or None,
+                resolution_context_edges=resolution_context_edges or None,
+            ) if extract_targets else {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 0, "output_tokens": 0,
+            }
+        status["touched"] = sorted(
+            _rel_key(t, watch_root) or str(t) for t in extract_targets
+        )
+        partial_marker = (
+            {"partial": True, "unvisited_roots": sorted(status["unvisited_roots"])}
+            if status["partial"] else {}
+        )
         _rebase_relative_source_files(result, watch_root, project_root)
 
         # #2543: AST sources that failed this run (error result, or extractor
@@ -1409,6 +1640,9 @@ def _rebuild_code(
         rebuilt_sources |= set(deleted_paths)
         out.mkdir(exist_ok=True)
 
+        # A partial run or a previously partial graph must always be rewritten:
+        # the no-change short-circuits below would otherwise keep a stale marker.
+        _partial_pending = bool(partial_marker) or bool((existing_graph_data or {}).get("partial"))
         if no_cluster:
             # Normalise to "links" key so schema is consistent with the full clustered path.
             # Dedupe parallel edges (the clustered path's DiGraph collapses them implicitly);
@@ -1423,6 +1657,7 @@ def _rebuild_code(
                 # `graphify update --no-cluster` can't silently drop it -
                 # `result` (the raw merged extraction) never carries one.
                 "directed": bool((existing_graph_data or {}).get("directed", False)),
+                **partial_marker,
             }
             candidate_graph_text = _json_text(candidate_graph_data)
             same_graph = False
@@ -1449,7 +1684,7 @@ def _rebuild_code(
                     )
                 except Exception:
                     same_graph = False
-            if not same_graph:
+            if not same_graph or _partial_pending:
                 if not _check_shrink(
                     force, existing_graph_data, candidate_graph_data,
                     had_explicit_deletions=bool(deleted_paths),
@@ -1490,7 +1725,7 @@ def _rebuild_code(
             if flag.exists():
                 flag.unlink()
 
-            if same_graph:
+            if same_graph and not _partial_pending:
                 print("[graphify watch] No code-graph changes detected (--no-cluster); outputs left untouched.")
             else:
                 print(
@@ -1512,7 +1747,7 @@ def _rebuild_code(
         # build_from_json defaults to directed=False otherwise.
         G = build_from_json(result, directed=bool((existing_graph_data or {}).get("directed", False)))
         candidate_topology = _topology_from_graph(G)
-        if existing_graph_data:
+        if existing_graph_data and not _partial_pending:
             try:
                 same_topology = (
                     json.dumps(_canonical_topology_for_compare(existing_graph_data), sort_keys=True, ensure_ascii=False)
@@ -1615,6 +1850,9 @@ def _rebuild_code(
         if not json_written:
             return False
         candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
+        if partial_marker:
+            candidate_graph_data.update(partial_marker)
+            graph_tmp.write_text(json.dumps(candidate_graph_data, ensure_ascii=False), encoding="utf-8")
         same_graph = False
         same_report = False
         if existing_graph.exists():
@@ -1644,7 +1882,7 @@ def _rebuild_code(
         if report_path.exists():
             old_report = report_path.read_text(encoding="utf-8")
             same_report = _report_for_compare(old_report) == _report_for_compare(report)
-        no_change = same_graph and same_report
+        no_change = same_graph and same_report and not _partial_pending
         if no_change:
             graph_tmp.unlink(missing_ok=True)
             print("[graphify watch] No code-graph changes detected; graph.json/GRAPH_REPORT.md left untouched.")

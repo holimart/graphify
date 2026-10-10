@@ -774,6 +774,8 @@ graphify check-update ./src
 graphify update ./src
 graphify update ./src --no-cluster  # skip reclustering, write raw AST graph only
 graphify update ./src --force       # overwrite even if new graph has fewer nodes
+graphify update ./src --changed-only         # incremental only: refuse (exit 1) instead of a full re-extract when no stat baseline exists
+graphify update ./src --budget-seconds 60    # stop extraction at the deadline; writes graph.json with partial: true, exits 3
 graphify cluster-only ./my-project
 graphify cluster-only ./my-project --graph path/to/graph.json  # custom graph location
 graphify cluster-only ./my-project --max-concurrency 16 --batch-size 200  # parallel community labeling (large graphs)
@@ -785,6 +787,19 @@ graphify cluster-only ./my-project --backend=gemini --model gemini-2.5-pro  # sp
 graphify label ./my-project                                    # (re)name communities with the configured backend
 graphify label ./my-project --backend=openai --model gpt-4o   # force a specific backend and model
 ```
+
+**Incremental update (default).** `graphify update` keeps a per-file stat sidecar at
+`graphify-out/extract_stat.json` (`mtime_ns` and `size` per code file, written after each
+successful rebuild). A later `update` re-extracts only files whose stat changed, plus deleted
+files, and touches zero files when nothing changed. Use `--force` to re-extract everything,
+for example after an edit that keeps both mtime and size identical. The first run, or a run
+with a missing sidecar, is a full extraction. The sidecar is trusted only while
+`graph.json` still has the stat it recorded; an explicit change-list run (for example the
+watcher's `changed_paths` path) drops it, so the next default update re-baselines. The full
+rebuild's gitignore and corpus sweeps still run. `--budget-seconds N` stops at the deadline:
+extraction is grouped by top-level directory, groups not started are listed in
+`unvisited_roots`, and their nodes keep their previous state. Budgeted extraction resolves
+cross-directory references only within a group, so a budgeted graph is approximate.
 
 > **Community names:** inside an agent (Claude Code, Gemini CLI) the agent names communities itself. When you run the bare CLI, `cluster-only` auto-names them with the configured backend (built-in or custom OpenAI-compatible provider) — pass `--no-label` to keep `Community N`, or run `graphify label` to (re)generate names on demand.
 

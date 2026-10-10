@@ -2077,14 +2077,35 @@ def dispatch_command(cmd: str) -> None:
     elif cmd == "update":
         force = os.environ.get("GRAPHIFY_FORCE", "").lower() in ("1", "true", "yes")
         no_cluster = False
+        changed_only = False
+        budget_seconds: float | None = None
         args = sys.argv[2:]
         watch_arg: str | None = None
-        for a in args:
+        i_upd = 0
+        while i_upd < len(args):
+            a = args[i_upd]
+            i_upd += 1
             if a == "--force":
                 force = True
                 continue
             if a == "--no-cluster":
                 no_cluster = True
+                continue
+            if a == "--changed-only":
+                changed_only = True
+                continue
+            if a == "--budget-seconds" or a.startswith("--budget-seconds="):
+                raw = a.split("=", 1)[1] if "=" in a else (args[i_upd] if i_upd < len(args) else "")
+                if "=" not in a:
+                    i_upd += 1
+                try:
+                    budget_seconds = float(raw)
+                except ValueError:
+                    print(f"error: --budget-seconds needs a number, got {raw!r}", file=sys.stderr)
+                    sys.exit(2)
+                if budget_seconds < 0:
+                    print("error: --budget-seconds must be >= 0", file=sys.stderr)
+                    sys.exit(2)
                 continue
             if a.startswith("-"):
                 print(f"error: unknown update option: {a}", file=sys.stderr)
@@ -2112,7 +2133,18 @@ def dispatch_command(cmd: str) -> None:
         # Interactive CLI: block on the per-repo lock rather than skip, so the
         # user sees their explicit `graphify update` complete instead of
         # exiting silently when a hook-driven rebuild happens to be running.
-        ok = _rebuild_code(watch_path, force=force, no_cluster=no_cluster, block_on_lock=True)
+        update_status: dict = {}
+        ok = _rebuild_code(
+            watch_path, force=force, no_cluster=no_cluster, block_on_lock=True,
+            budget_seconds=budget_seconds, changed_only=changed_only, status=update_status,
+        )
+        if ok and update_status.get("partial"):
+            roots = ", ".join(update_status.get("unvisited_roots", [])) or "?"
+            print(
+                "Code graph PARTIAL: budget reached; unvisited roots: "
+                f"{roots}. graph.json is marked partial: true. Re-run to continue."
+            )
+            sys.exit(3)
         if ok:
             print("Code graph updated. For doc/paper/image changes run /graphify --update in your AI assistant.")
             if not (
