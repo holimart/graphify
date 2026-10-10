@@ -3793,7 +3793,9 @@ def dispatch_command(cmd: str) -> None:
     elif cmd == "update":
         force = os.environ.get("GRAPHIFY_FORCE", "").lower() in ("1", "true", "yes")
         no_cluster = False
-        args = sys.argv[2:]
+        changed_only = False
+        budget_seconds: float | None = None
+        args = iter(sys.argv[2:])
         watch_arg: str | None = None
         for a in args:
             if a == "--force":
@@ -3801,6 +3803,20 @@ def dispatch_command(cmd: str) -> None:
                 continue
             if a == "--no-cluster":
                 no_cluster = True
+                continue
+            if a == "--changed-only":
+                changed_only = True
+                continue
+            if a == "--budget-seconds" or a.startswith("--budget-seconds="):
+                raw = a.split("=", 1)[1] if "=" in a else next(args, "")
+                try:
+                    budget_seconds = float(raw)
+                except ValueError:
+                    print(f"error: --budget-seconds needs a number, got {raw!r}", file=sys.stderr)
+                    sys.exit(2)
+                if not budget_seconds >= 0:
+                    print("error: --budget-seconds must be >= 0", file=sys.stderr)
+                    sys.exit(2)
                 continue
             if a.startswith("-"):
                 print(f"error: unknown update option: {a}", file=sys.stderr)
@@ -3836,13 +3852,24 @@ def dispatch_command(cmd: str) -> None:
         # manifest, so a warm tree costs what changed rather than the whole
         # corpus. `--force` and a missing/unreadable manifest both keep the
         # full path (see _rebuild_code).
+        update_status: dict = {}
         ok = _rebuild_code(
             watch_path,
             incremental=True,
             force=force,
             no_cluster=no_cluster,
             block_on_lock=True,
+            budget_seconds=budget_seconds,
+            changed_only=changed_only,
+            status=update_status,
         )
+        if ok and update_status["partial"]:
+            print(
+                "Code graph PARTIAL: budget reached; unvisited roots: "
+                f"{', '.join(update_status['unvisited_roots'])}. graph.json is marked "
+                "partial: true. Re-run to continue."
+            )
+            sys.exit(3)
         if ok:
             print("Code graph updated. For doc/paper/image changes run /graphify --update in your AI assistant.")
             if not (

@@ -575,6 +575,15 @@ Common install and extraction issues and their fixes: **[Troubleshooting](https:
 
 Every command and flag, with examples: **[CLI reference](https://docs.graphify.com/reference/overview)**.
 
+Fork-only flags of `graphify update`:
+
+```bash
+graphify update ./src --changed-only         # refuse (exit 1) instead of re-extracting the whole corpus
+graphify update ./src --budget-seconds 60    # stop extraction at the deadline; graph.json gets partial: true, exit 3
+```
+
+A budgeted run extracts one top-level directory at a time and names the ones it did not start in `unvisited_roots`; the next `update` picks them up. References between two directories extracted in one budgeted run are not resolved, so such a graph is approximate.
+
 ---
 
 ## Learn more

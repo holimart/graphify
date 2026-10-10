@@ -3123,6 +3123,70 @@ def _keep_unchanged_clustered_graph(
     return True
 
 
+#: Files a budget-stopped run left unextracted, beside the graph that lacks them.
+#: Its presence also vetoes the no-change exits, which would otherwise keep a
+#: ``partial`` marker forever once the unvisited files are deleted from disk.
+_PARTIAL_STATE_NAME = ".graphify_partial.json"
+
+
+def _rel_key(path: Path, root: Path) -> str:
+    absolute = Path(os.path.abspath(path))
+    try:
+        return absolute.relative_to(root).as_posix()
+    except ValueError:
+        return absolute.as_posix()
+
+
+def _read_partial_files(out: Path) -> set[str]:
+    try:
+        data = json.loads((out / _PARTIAL_STATE_NAME).read_text(encoding="utf-8"))
+        return {str(f) for f in data["unvisited_files"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
+def _write_partial_files(out: Path, files: set[str]) -> None:
+    path = out / _PARTIAL_STATE_NAME
+    if files:
+        write_text_atomic(path, json.dumps({"unvisited_files": sorted(files)}, ensure_ascii=False))
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _top_level_group(rel: str) -> str:
+    return rel.split("/", 1)[0] if "/" in rel else "."
+
+
+def _extract_within_budget(
+    targets: list[Path],
+    deadline: float,
+    root: Path,
+    extract_group: Callable[[list[Path]], dict],
+) -> tuple[dict, list[Path], list[Path]]:
+    """Extract one top-level directory at a time; start none after ``deadline``.
+
+    Returns ``(result, visited, unvisited)``. A started group always finishes, so
+    the budget can be overshot by one group.
+    """
+    groups: dict[str, list[Path]] = {}
+    for target in targets:
+        groups.setdefault(_top_level_group(_rel_key(target, root)), []).append(target)
+    result: dict = {"nodes": [], "edges": [], "hyperedges": []}
+    visited: list[Path] = []
+    unvisited: list[Path] = []
+    for name in sorted(groups):
+        if time.monotonic() >= deadline:
+            unvisited.extend(groups[name])
+            continue
+        for key, value in extract_group(groups[name]).items():
+            # Every list key, not a fixed set: reconcile reads extracted_sources
+            # and the manifest reads failed_sources.
+            if isinstance(value, list):
+                result.setdefault(key, []).extend(value)
+        visited.extend(groups[name])
+    return {**result, "input_tokens": 0, "output_tokens": 0}, visited, unvisited
+
+
 def _rebuild_code(
     watch_path: Path,
     *,
@@ -3133,6 +3197,9 @@ def _rebuild_code(
     no_cluster: bool = False,
     acquire_lock: bool = True,
     block_on_lock: bool = False,
+    budget_seconds: float | None = None,
+    changed_only: bool = False,
+    status: dict | None = None,
 ) -> bool:
     """Re-run AST extraction + build + optional cluster + report for code files. No LLM needed.
 
@@ -3167,8 +3234,25 @@ def _rebuild_code(
     ``no_cluster`` skips community detection and writes raw merged extraction
     JSON to graphify-out/graph.json (mirrors ``extract --no-cluster``).
 
+    ``budget_seconds`` stops extraction at the deadline. Files are extracted per
+    top-level directory; directories not started keep their previous graph state,
+    stay unstamped in the manifest (so the next incremental run picks them up) and
+    are named in the graph's ``unvisited_roots`` beside ``partial: true``.
+    References between two directories extracted in one budgeted run are not
+    resolved, so a budgeted graph is approximate even once complete.
+
+    ``changed_only`` refuses (returns False) where an ``incremental`` run would
+    fall back to re-extracting the whole corpus.
+
+    ``status`` (optional dict) receives ``partial``, ``unvisited_roots`` and
+    ``touched`` (root-relative files extracted by this call).
+
     Returns True on success, False on error or skipped-due-to-lock.
     """
+    status = status if status is not None else {}
+    for key, empty in (("partial", False), ("unvisited_roots", []), ("touched", [])):
+        status.setdefault(key, empty)
+    deadline = None if budget_seconds is None else time.monotonic() + budget_seconds
     frozen = _gc_frozen_here()
     try:
         return _rebuild_code_inner(
@@ -3180,6 +3264,9 @@ def _rebuild_code(
             no_cluster=no_cluster,
             acquire_lock=acquire_lock,
             block_on_lock=block_on_lock,
+            budget_deadline=deadline,
+            changed_only=changed_only,
+            status=status,
         )
     finally:
         _gc_unfreeze(frozen)
@@ -3242,6 +3329,9 @@ def _rebuild_code_inner(
     no_cluster: bool = False,
     acquire_lock: bool = True,
     block_on_lock: bool = False,
+    budget_deadline: float | None = None,
+    changed_only: bool = False,
+    status: dict,
 ) -> bool:
     if not _stabilize_rebuild_cwd(watch_path):
         return False
@@ -3311,6 +3401,11 @@ def _rebuild_code_inner(
                 if changed_paths is not None and not full
                 else None
             )
+            def _budget_left() -> float | None:
+                if budget_deadline is None:
+                    return None
+                return max(0.0, budget_deadline - time.monotonic())
+
             ok = _rebuild_code(
                 watch_path,
                 changed_paths=merged,
@@ -3321,6 +3416,9 @@ def _rebuild_code_inner(
                 force=force,
                 no_cluster=no_cluster,
                 acquire_lock=False,
+                budget_seconds=_budget_left(),
+                changed_only=changed_only,
+                status=status,
             )
             # Late-arrival drain: another hook may have queued work while we
             # were rebuilding — even a full rebuild only saw files as they were
@@ -3341,6 +3439,9 @@ def _rebuild_code_inner(
                     force=force,
                     no_cluster=no_cluster,
                     acquire_lock=False,
+                    budget_seconds=_budget_left(),
+                    changed_only=changed_only,
+                    status=status,
                 ) and ok
             return ok
 
@@ -3425,9 +3526,12 @@ def _rebuild_code_inner(
 
         report_path = out / "GRAPH_REPORT.md"
         report_missing = not no_cluster and not report_path.exists()
+        was_partial = (out / _PARTIAL_STATE_NAME).exists()
+        manifest_derived = changed_paths is None
         if changed_paths is None and not force:
             if (
                 not report_missing
+                and not was_partial
                 and _inputs_unchanged(detected, out / "manifest.json", watch_root)
                 and _build_state_matches(out, _build_state_now)
             ):
@@ -3492,8 +3596,15 @@ def _rebuild_code_inner(
                             f"[graphify watch] Incremental: none of the {scanned} scanned "
                             "files differ from the last build."
                         )
-                        if not excluded_rows and not report_missing:
+                        if not excluded_rows and not report_missing and not was_partial:
                             return True
+
+        if changed_only and changed_paths is None and not force:
+            print(
+                "[graphify watch] --changed-only: no usable baseline for an incremental "
+                "update; run a full `graphify update` first (or pass --force)."
+            )
+            return False
 
         # #2495: hand reconcile the same ignore decisions the detect() call
         # above made, so a newly-ignored file that still exists on disk is
@@ -3919,17 +4030,30 @@ def _rebuild_code_inner(
                 resolution_context_stub_ids = set()
 
         commit = _git_head(cwd=watch_root)
-        result = extract(
-            extract_targets,
-            cache_root=watch_root,
-            resolution_context_nodes=resolution_context_nodes or None,
-            resolution_context_edges=resolution_context_edges or None,
-            resolution_context_stub_ids=resolution_context_stub_ids or None,
-            refresh_paths=neighbour_partners or None,
-        ) if extract_targets else {
-            "nodes": [], "edges": [], "hyperedges": [],
-            "input_tokens": 0, "output_tokens": 0,
-        }
+        def _extract_targets(targets: list[Path]) -> dict:
+            return extract(
+                targets,
+                cache_root=watch_root,
+                resolution_context_nodes=resolution_context_nodes or None,
+                resolution_context_edges=resolution_context_edges or None,
+                resolution_context_stub_ids=resolution_context_stub_ids or None,
+                refresh_paths=neighbour_partners or None,
+            )
+
+        unvisited: list[Path] = []
+        if budget_deadline is not None and extract_targets:
+            result, extract_targets, unvisited = _extract_within_budget(
+                extract_targets, budget_deadline, watch_root, _extract_targets
+            )
+        else:
+            result = _extract_targets(extract_targets) if extract_targets else {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 0, "output_tokens": 0,
+            }
+        # A budget-stopped run replaces only what it reached: treating it as a full
+        # rebuild would evict sourceless nodes the unvisited files still use, and
+        # excuse any shrink.
+        full_rebuild = changed_paths is None and not unvisited
         _rebase_relative_source_files(result, watch_root, project_root)
 
         # Extraction is over: everything reachable is live for the rest of the
@@ -3944,9 +4068,12 @@ def _rebuild_code_inner(
         # gate reports them unchanged forever and only deleting graphify-out/
         # recovers. Mirrors the extract CLI's _stamped_manifest_files handling.
         _failed_ast_sources = set(result.get("failed_sources") or [])
+        # Unvisited files are left unstamped the same way, so the next incremental
+        # run re-queues them.
+        _unstamped_sources = _failed_ast_sources | {str(p) for p in unvisited}
 
         def _ast_manifest_files() -> dict[str, list[str]]:
-            """detected["files"] minus this run's failed AST sources (#2543).
+            """detected["files"] minus this run's failed (#2543) and unvisited sources.
 
             Only the STAMPED set shrinks; scan_corpus at the save sites stays
             the raw detect output so #1908 pruning is unaffected.
@@ -3956,11 +4083,11 @@ def _rebuild_code_inner(
             the next run (#4740). They are not extract targets and stay out of
             scan_corpus, so nothing else sees them.
             """
-            if not _failed_ast_sources:
+            if not _unstamped_sources:
                 stamped = detected["files"]
             else:
-                failed_res = set(_failed_ast_sources)
-                for p in _failed_ast_sources:
+                failed_res = set(_unstamped_sources)
+                for p in _unstamped_sources:
                     try:
                         failed_res.add(str(resolve_cached(p)))
                     except (OSError, RuntimeError):
@@ -3992,7 +4119,7 @@ def _rebuild_code_inner(
             the gate compares against the outputs too, so it cannot vouch for a
             graph that was half written.
             """
-            _write_build_state(out, _build_state_now, full_clean=changed_paths is None)
+            _write_build_state(out, _build_state_now, full_clean=full_rebuild)
 
         # Preserve semantic nodes/edges from a previous full run.
         # AST-only rebuild replaces nodes for changed files; everything else is kept.
@@ -4011,7 +4138,7 @@ def _rebuild_code_inner(
                 watch_root=watch_root,
                 code_files=code_files,
                 extract_targets=extract_targets,
-                full_rebuild=changed_paths is None,
+                full_rebuild=full_rebuild,
                 deleted_paths=deleted_paths,
                 deleted_source_identities=deleted_source_identities,
                 is_ignored_always=_ignored_always,
@@ -4028,6 +4155,31 @@ def _rebuild_code_inner(
             print(f"error: {exc}", file=sys.stderr)
             return False
 
+        still_unvisited = {_rel_key(p, watch_root) for p in unvisited}
+        if not manifest_derived and (existing_graph_data or {}).get("partial"):
+            # An explicit change list says nothing about files an earlier budgeted
+            # run skipped. Runs that derive their own change set re-queue those.
+            extractable = {
+                _rel_key(p, watch_root) for p in code_files if p not in semantic_doc_files
+            }
+            reached = {_rel_key(p, watch_root) for p in extract_targets}
+            still_unvisited |= (_read_partial_files(out) & extractable) - reached
+        partial_marker: dict = {}
+        if still_unvisited:
+            partial_marker = {
+                "partial": True,
+                "unvisited_roots": sorted({_top_level_group(f) for f in still_unvisited}),
+            }
+        marker_changed = partial_marker != {
+            k: v for k, v in (existing_graph_data or {}).items()
+            if k in ("partial", "unvisited_roots")
+        }
+        status["partial"] = bool(partial_marker)
+        status["unvisited_roots"] = partial_marker.get("unvisited_roots", [])
+        status["touched"] = sorted(
+            {*status["touched"], *(_rel_key(p, watch_root) for p in extract_targets)}
+        )
+
         # The equality skips below compare parsed data, not layout; an existing
         # multi-line graph.json must still be rewritten compact (#3413).
         legacy_layout = existing_graph.exists() and not _is_single_line(existing_graph)
@@ -4037,7 +4189,7 @@ def _rebuild_code_inner(
         # shrink (a removed function), so the shrink-guard should not block the
         # write when every lost node belongs to one of them (or a deleted file).
         _rebuilt_root = str(project_root)
-        if changed_paths is None:
+        if full_rebuild:
             rebuilt_sources = {
                 _nsf(str(p.relative_to(project_root)), _rebuilt_root)
                 for p in code_files if p.is_relative_to(project_root)
@@ -4086,6 +4238,7 @@ def _rebuild_code_inner(
                 # `result` (the raw merged extraction) never carries one.
                 "directed": _directed,
                 "multigraph": _has_parallel_links(raw_links, directed=_directed),
+                **partial_marker,
             }
             # This path writes the raw merged extraction, not a build_from_json
             # graph, so mint the same external stubs the builder does — otherwise
@@ -4158,11 +4311,12 @@ def _rebuild_code_inner(
                 # instead of surviving as phantom "deleted" entries (#1908).
                 # Failed AST sources are dropped from the stamped set and
                 # their prior hashes blanked (#2543).
+                _write_partial_files(out, still_unvisited)
                 save_manifest(
                     _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
                     kind="ast", root=watch_root,
                     scan_corpus={f for _fl in detected["files"].values() for f in _fl},
-                    clear_ast=_failed_ast_sources or None,
+                    clear_ast=_unstamped_sources or None,
                 )
                 _stamp_build_state()
             except Exception:
@@ -4201,16 +4355,17 @@ def _rebuild_code_inner(
             except Exception:
                 same_topology = False
             # A missing report still needs the clustered report generator.
-            if same_topology and not report_missing:
+            if same_topology and not report_missing and not marker_changed:
                 try:
                     from graphify.detect import save_manifest
                     # Full-scan save: prune excluded-but-alive rows (#1908);
                     # leave failed AST sources unstamped (#2543).
+                    _write_partial_files(out, still_unvisited)
                     save_manifest(
                         _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
                         kind="ast", root=watch_root,
                         scan_corpus={f for _fl in detected["files"].values() for f in _fl},
-                        clear_ast=_failed_ast_sources or None,
+                        clear_ast=_unstamped_sources or None,
                     )
                 except Exception:
                     pass
@@ -4370,6 +4525,9 @@ def _rebuild_code_inner(
         if not json_written:
             return False
         candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
+        if partial_marker:
+            candidate_graph_data.update(partial_marker)
+            graph_tmp.write_text(_json_text(candidate_graph_data), encoding="utf-8")
         same_graph = False
         if existing_graph.exists():
             try:
@@ -4463,11 +4621,12 @@ def _rebuild_code_inner(
             from graphify.detect import save_manifest
             # Full-scan save: prune excluded-but-alive rows (#1908);
             # leave failed AST sources unstamped (#2543).
+            _write_partial_files(out, still_unvisited)
             save_manifest(
                 _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
                 kind="ast", root=watch_root,
                 scan_corpus={f for _fl in detected["files"].values() for f in _fl},
-                clear_ast=_failed_ast_sources or None,
+                clear_ast=_unstamped_sources or None,
             )
         except Exception:
             pass
